@@ -352,6 +352,10 @@
 * Update all the deps
 * Fix couple of subtle bugs
 
+## 0.54.0
+* Update all the dependencies
+* Target .NET 11 as well
+
 ---
 
 [runeanielsen]: https://github.com/runeanielsen
