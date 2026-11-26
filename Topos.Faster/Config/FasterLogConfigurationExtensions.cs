@@ -122,7 +122,8 @@ public static class FasterLogConfigurationExtensions
                 loggerFactory: c.Get<ILoggerFactory>(),
                 deviceManager: c.Get<IDeviceManager>(),
                 logEntrySerializer: c.Get<ILogEntrySerializer>(),
-                eventExpirationHelper: c.Get<EventExpirationHelper>()
+                eventExpirationHelper: c.Get<EventExpirationHelper>(),
+                commitTimeout: builder.GetCommitTimeout()
             ))
             .Other<ILogEntrySerializer>().Register(_ => new ProtobufLogEntrySerializer())
             .Other<EventExpirationHelper>().Register(c => new EventExpirationHelper(

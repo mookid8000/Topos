@@ -4,8 +4,14 @@ using ILogger = Microsoft.Extensions.Logging.ILogger;
 
 namespace Topos.Internals;
 
+/// <summary>
+/// Forwards FASTER's log output to Topos' logger. FASTER's messages are passed as an argument (not as the message
+/// template, because they can contain braces), and exceptions are passed on.
+/// </summary>
 class MicrosoftLoggerAdapter : ILogger
 {
+    const string Template = "FASTER {message}";
+
     readonly Logging.ILogger _logger;
 
     public MicrosoftLoggerAdapter(Logging.ILogger logger)
@@ -15,27 +21,41 @@ class MicrosoftLoggerAdapter : ILogger
 
     public void Log<TState>(LogLevel logLevel, EventId eventId, TState state, Exception exception, Func<TState, Exception, string> formatter)
     {
-        var message = $"FASTER {formatter(state, exception)}";
+        var message = formatter(state, exception);
 
         switch (logLevel)
         {
             case LogLevel.None:
             case LogLevel.Trace:
             case LogLevel.Debug:
-                _logger.Debug(message);
+                _logger.Debug(Template, message);
                 break;
-            
+
             case LogLevel.Information:
-                _logger.Info(message);
+                _logger.Info(Template, message);
                 break;
-            
+
             case LogLevel.Warning:
-                _logger.Warn(message);
+                if (exception != null)
+                {
+                    _logger.Warn(exception, Template, message);
+                }
+                else
+                {
+                    _logger.Warn(Template, message);
+                }
                 break;
-            
+
             case LogLevel.Error:
             case LogLevel.Critical:
-                _logger.Error(message);
+                if (exception != null)
+                {
+                    _logger.Error(exception, Template, message);
+                }
+                else
+                {
+                    _logger.Error(Template, message);
+                }
                 break;
 
             default:

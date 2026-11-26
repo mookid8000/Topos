@@ -14,19 +14,22 @@ class BlobStorageDeviceManager : IInitializable, IDisposable, IDeviceManager
 {
     readonly ConcurrentDictionary<string, Lazy<FasterLog>> _logs = new();
     readonly Disposables _disposables = new();
+    readonly LogMonitorSettings _monitorSettings;
     readonly string _connectionString;
     readonly string _containerName;
     readonly ILogger _logger;
 
-    public BlobStorageDeviceManager(ILoggerFactory loggerFactory, string connectionString, string containerName)
+    public BlobStorageDeviceManager(ILoggerFactory loggerFactory, string connectionString, string containerName, LogMonitorSettings monitorSettings = null)
     {
         if (loggerFactory == null) throw new ArgumentNullException(nameof(loggerFactory));
         _connectionString = connectionString ?? throw new ArgumentNullException(nameof(connectionString));
         _containerName = containerName ?? throw new ArgumentNullException(nameof(containerName));
+        _monitorSettings = monitorSettings;
 
         if (!AzureBlobsHelper.IsValidConnectionString(_connectionString))
         {
-            throw new ArgumentException($"The connection string '{connectionString}' does not look like a valid Azure storage connection string");
+            // do not include the connection string in the exception - it contains the account key
+            throw new ArgumentException("The connection string does not look like a valid Azure storage connection string (expected either UseDevelopmentStorage=true or AccountName=...;AccountKey=...)");
         }
 
         _logger = loggerFactory.GetLogger(GetType());
@@ -47,10 +50,11 @@ class BlobStorageDeviceManager : IInitializable, IDisposable, IDeviceManager
 
         var loggerAdapter = new MicrosoftLoggerAdapter(_logger);
         var directoryName = SanitizeTopicName(topic);
+        var logName = $"{_containerName}/{directoryName}";
 
         var pooledDevice = SingletonPool.GetInstance(deviceKey, () =>
         {
-            _logger.Debug("Initializing singleton Azure Blobs device with key {key}", deviceKey);
+            _logger.Debug("Initializing singleton Azure Blobs device for {logName}", logName);
 
             if (new AzureBlobsHelper(_connectionString).CreateContainerIfNotExists(_containerName))
             {
@@ -71,52 +75,66 @@ class BlobStorageDeviceManager : IInitializable, IDisposable, IDeviceManager
 
         var device = pooledDevice.Instance;
 
-        var pooledCheckpointManager = SingletonPool.GetInstance(managerKey, () =>
+        var pooledCommitManager = SingletonPool.GetInstance(managerKey, () =>
         {
-            _logger.Debug("Initializing singleton Azure Blobs checkpoint manager with key {key}", managerKey);
+            _logger.Debug("Initializing singleton Azure Blobs commit manager for {logName}", logName);
 
-            var deviceFactory = new AzureStorageNamedDeviceFactory(_connectionString, logger: loggerAdapter);
-            var namingScheme = new DefaultCheckpointNamingScheme(baseName: $"{_containerName}/{directoryName}");
-
-            return new DeviceLogCommitCheckpointManager(deviceFactory, namingScheme, logger: loggerAdapter);
+            return new AzureBlobLogCommitManager(_connectionString, _containerName, directoryName, _logger);
         });
 
-        _disposables.Add(pooledCheckpointManager);
+        _disposables.Add(pooledCommitManager);
 
-        var checkpointManager = pooledCheckpointManager.Instance;
+        var commitManager = pooledCommitManager.Instance;
 
         var pooledLog = SingletonPool.GetInstance(logKey, () =>
         {
-            _logger.Debug("Initializing singleton log instance with key {key}", logKey);
+            _logger.Debug("Initializing singleton log instance for {logName}", logName);
 
             var settings = new FasterLogSettings
             {
-                LogCommitManager = checkpointManager,
+                LogCommitManager = commitManager,
                 LogDevice = device,
                 PageSizeBits = 23   //< page size is 2^23 = 8 MB
             };
 
-            return new FasterLog(settings, logger: loggerAdapter);
+            var log = new FasterLog(settings, logger: loggerAdapter);
+
+            if (commitManager.RecoveryReadFailures > 0)
+            {
+                log.Dispose();
+
+                // FASTER silently falls back to an older commit when it cannot read the latest one, which would rewind
+                // the log and make it overwrite data - refuse to go on, a restart will probably fix it
+                throw new FasterLogUnhealthyException(
+                    $"Could not read {commitManager.RecoveryReadFailures} commit(s) of the FasterLog {logName} because of storage errors (see the preceding log lines), so the log might have been recovered from an older commit. Refusing to use the log - please check that the storage is reachable, and restart");
+            }
+
+            var monitor = new LogMonitor(logName, log, _logger, _monitorSettings);
+            monitor.WatchAzureStorageDevice(device);
+
+            // never persist a commit after the device has been terminated (its writes are fake from then on)
+            commitManager.BeforeCommit = monitor.ThrowIfFatal;
+
+            var monitoredLog = new MonitoredLog(log, monitor);
+
+            try
+            {
+                monitoredLog.InitializeIfEmpty(topic, _logger);
+            }
+            catch
+            {
+                monitoredLog.Dispose();
+                throw;
+            }
+
+            return monitoredLog;
         });
 
         _disposables.Add(pooledLog);
 
-        _logger.Debug("Singleton pool contains the following keys with refcount > 0: {keys}", SingletonPool.ActiveKeys);
+        _logger.Debug("Singleton pool contains {count} keys with refcount > 0", SingletonPool.ActiveKeys.Count);
 
-        var log = pooledLog.Instance;
-
-        if (log.CommittedUntilAddress == log.BeginAddress)
-        {
-            _logger.Debug("Detected un-initialized log for topic {topic} - will write dummy data", topic);
-            log.Enqueue(FasterLogConsumerImplementation.DummyData);
-            log.Commit(spinWait: true);
-        }
-        else
-        {
-            _logger.Debug("Detected log for topic {topic} was already initialized", topic);
-        }
-
-        return log;
+        return pooledLog.Instance.Log;
     }
 
     static string SanitizeTopicName(string topic) => topic;

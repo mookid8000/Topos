@@ -355,6 +355,16 @@
 ## 0.54.0
 * Update all the dependencies
 * Target .NET 11 as well
+* FASTER: Make it loud when the log stops persisting - see the "Health" section of the Topos.Faster README:
+* Detect when FASTER terminates the Azure storage device (after which it silently discards all writes) and treat it as fatal: sends fail with `FasterLogUnhealthyException`, consumers stop dispatching, and no more commits are persisted
+* Detect commits that make no progress, and retry them (FASTER loses a commit request when the commit fails)
+* Expose problems via `FasterLogHealth` (`IsHealthy`, `HasFatalProblems`, `GetProblems()`, `ProblemDetected`), log them at ERROR level, and log progress every 5 minutes
+* FASTER: New commit manager for Azure Blobs, which fails commits that could not be written (FASTER's own ignores errors, which made in-memory commits run ahead of what was persisted) and refuses to start when commits cannot be read (instead of silently recovering from an older commit). Compatible with commits written by earlier versions and vice versa
+* FASTER: Producer commit timeout (default 60 s, configurable with `SetCommitTimeout`) - previously a lost commit made the producer hang forever
+* FASTER: Consumer validates its stored position at startup and refuses to consume from a position that is beyond the end of the log or not at the start of a record
+* FASTER: Consumer no longer waits forever on a failed log, and backs off when it keeps failing
+* FASTER: Pass exceptions from FASTER to the Topos logger, and stop logging pool keys (they contained the storage connection string incl. the account key) at DEBUG level
+* FASTER: Producer now respects its max batch size, and no longer throws unobserved exceptions when a send was cancelled before it completed
 
 ---
 

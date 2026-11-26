@@ -18,23 +18,29 @@ namespace Topos.Faster;
 
 class FasterLogProducerImplementation : IProducerImplementation, IInitializable
 {
+    public static readonly TimeSpan DefaultCommitTimeout = TimeSpan.FromSeconds(60);
+
     readonly CancellationTokenSource _cancellationTokenSource = new();
     readonly ConcurrentQueue<WriteTask> _writeTasks = new();
     readonly AsyncSemaphore _queueItemsSemaphore = new(initialCount: 0);
     readonly EventExpirationHelper _eventExpirationHelper;
     readonly ILogEntrySerializer _logEntrySerializer;
     readonly IDeviceManager _deviceManager;
+    readonly TimeSpan _commitTimeout;
     readonly ILogger _logger;
 
     Task _writer;
 
-    public FasterLogProducerImplementation(ILoggerFactory loggerFactory, IDeviceManager deviceManager, ILogEntrySerializer logEntrySerializer, EventExpirationHelper eventExpirationHelper)
+    public FasterLogProducerImplementation(ILoggerFactory loggerFactory, IDeviceManager deviceManager, ILogEntrySerializer logEntrySerializer, EventExpirationHelper eventExpirationHelper, TimeSpan? commitTimeout = null)
     {
         if (loggerFactory == null) throw new ArgumentNullException(nameof(loggerFactory));
         _deviceManager = deviceManager ?? throw new ArgumentNullException(nameof(deviceManager));
         _logEntrySerializer = logEntrySerializer ?? throw new ArgumentNullException(nameof(logEntrySerializer));
         _eventExpirationHelper = eventExpirationHelper ?? throw new ArgumentNullException(nameof(eventExpirationHelper));
+        _commitTimeout = commitTimeout ?? DefaultCommitTimeout;
         _logger = loggerFactory.GetLogger(GetType());
+
+        if (_commitTimeout <= TimeSpan.Zero) throw new ArgumentOutOfRangeException(nameof(commitTimeout), _commitTimeout, "Commit timeout must be positive");
     }
 
     public Task SendAsync(string topic, string partitionKey, TransportMessage transportMessage, CancellationToken cancellationToken = default)
@@ -54,7 +60,7 @@ class FasterLogProducerImplementation : IProducerImplementation, IInitializable
     public void Initialize()
     {
         if (_writer != null) throw new InvalidOperationException("Attempted to initialize FasterLogProducerImplementation, but it has been initialized already!");
-        _logger.Info("Initializing FasterLog producer");
+        _logger.Info("Initializing FasterLog producer with commit timeout {commitTimeout}", _commitTimeout);
         _writer = Task.Run(WriterTask);
     }
 
@@ -79,9 +85,9 @@ class FasterLogProducerImplementation : IProducerImplementation, IInitializable
 
                 var tasks = DequeueNext(maxCount: 100);
 
-                _logger.Debug("Got {count} write tasks", tasks.Count);
-
                 if (!tasks.Any()) continue;
+
+                _logger.Debug("Got {count} write tasks", tasks.Count);
 
                 await Write(tasks, cancellationToken);
             }
@@ -115,18 +121,40 @@ class FasterLogProducerImplementation : IProducerImplementation, IInitializable
         try
         {
             var log = _deviceManager.GetLog(topic);
+            var monitor = LogMonitor.TryGet(log);
 
-            for (var index = 0; index < tasks.Count; index++)
+            // a log with a fatal problem silently discards writes - do not pretend that anything was written
+            monitor?.ThrowIfFatal();
+
+            using var timeoutCancellationTokenSource = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+            timeoutCancellationTokenSource.CancelAfter(_commitTimeout);
+
+            var timeoutToken = timeoutCancellationTokenSource.Token;
+
+            try
             {
-                foreach (var transportMessage in tasks[index].TransportMessages)
+                for (var index = 0; index < tasks.Count; index++)
                 {
-                    var bytes = _logEntrySerializer.Serialize(transportMessage);
+                    foreach (var transportMessage in tasks[index].TransportMessages)
+                    {
+                        var bytes = _logEntrySerializer.Serialize(transportMessage);
 
-                    await log.EnqueueAsync(bytes, cancellationToken);
+                        await log.EnqueueAsync(bytes, timeoutToken);
+                    }
                 }
+
+                // FasterLog's CommitAsync waits forever if the commit is lost (e.g. because of a storage error), so there must be a timeout
+                await log.CommitAsync(timeoutToken);
+            }
+            catch (OperationCanceledException exception) when (!cancellationToken.IsCancellationRequested && timeoutToken.IsCancellationRequested)
+            {
+                throw new TimeoutException(
+                    $"Writing to the FasterLog for topic '{topic}' did not complete within the commit timeout of {_commitTimeout} - the events are NOT confirmed as persisted (they may or may not be persisted later)",
+                    exception);
             }
 
-            await log.CommitAsync(cancellationToken);
+            // the storage device may have been terminated while we were committing, in which case the commit is fake
+            monitor?.ThrowIfFatal();
 
             for (var index = 0; index < tasks.Count; index++)
             {
@@ -135,8 +163,17 @@ class FasterLogProducerImplementation : IProducerImplementation, IInitializable
 
             _eventExpirationHelper.RegisterActivity(topic);
         }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            for (var index = 0; index < tasks.Count; index++)
+            {
+                tasks[index].Cancel(cancellationToken);
+            }
+        }
         catch (Exception exception)
         {
+            _logger.Error(exception, "Could not write {count} message batch(es) to FasterLog for topic {topic}", tasks.Count, topic);
+
             for (var index = 0; index < tasks.Count; index++)
             {
                 tasks[index].Fail(exception);
@@ -172,7 +209,7 @@ class FasterLogProducerImplementation : IProducerImplementation, IInitializable
     {
         var list = new List<WriteTask>(capacity: Math.Min(_writeTasks.Count, maxCount));
 
-        while (_writeTasks.TryDequeue(out var task))
+        while (list.Count < maxCount && _writeTasks.TryDequeue(out var task))
         {
             list.Add(task);
         }
@@ -182,7 +219,7 @@ class FasterLogProducerImplementation : IProducerImplementation, IInitializable
 
     class WriteTask
     {
-        readonly TaskCompletionSource<object> _taskCompletionSource = new();
+        readonly TaskCompletionSource<object> _taskCompletionSource = new(TaskCreationOptions.RunContinuationsAsynchronously);
         readonly CancellationTokenRegistration _cancellationRegistration;
 
         public string Topic { get; }
@@ -199,16 +236,23 @@ class FasterLogProducerImplementation : IProducerImplementation, IInitializable
 
         public Task Task => _taskCompletionSource.Task;
 
-        public void Succeed() => Task.Run(() =>
+        // "Try", because the caller may have cancelled already
+        public void Succeed()
         {
-            _taskCompletionSource.SetResult(null);
+            _taskCompletionSource.TrySetResult(null);
             _cancellationRegistration.Dispose();
-        });
+        }
 
-        public void Fail(Exception exception) => Task.Run(() =>
+        public void Fail(Exception exception)
         {
-            _taskCompletionSource.SetException(exception);
+            _taskCompletionSource.TrySetException(exception);
             _cancellationRegistration.Dispose();
-        });
+        }
+
+        public void Cancel(CancellationToken cancellationToken)
+        {
+            _taskCompletionSource.TrySetCanceled(cancellationToken);
+            _cancellationRegistration.Dispose();
+        }
     }
 }
