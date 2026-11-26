@@ -1,6 +1,6 @@
 <Project>
 	<PropertyGroup>
-		<LangVersion>13</LangVersion>
+		<LangVersion>15</LangVersion>
 		<Company>Rebus FM</Company>
 		<Authors>mookid8000</Authors>
 		<PackageLicenseExpression>MIT</PackageLicenseExpression>

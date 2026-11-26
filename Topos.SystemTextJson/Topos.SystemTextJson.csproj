@@ -1,7 +1,7 @@
 ﻿<Project Sdk="Microsoft.NET.Sdk">
 
 	<PropertyGroup>
-		<TargetFrameworks>net8.0;net10.0</TargetFrameworks>
+		<TargetFrameworks>net8.0;net10.0;net11.0</TargetFrameworks>
 		<RootNamespace>Topos</RootNamespace>
 		<Description>System.Text.Json-based message serializer for Topos.</Description>
 		<PackageReadmeFile>README.md</PackageReadmeFile>
@@ -9,7 +9,7 @@
 	</PropertyGroup>
 
 	<ItemGroup>
-		<PackageReference Include="system.text.json" Version="10.0.13" />
+		<PackageReference Include="system.text.json" Version="11.0.0" />
 	</ItemGroup>
 
 	<ItemGroup>
